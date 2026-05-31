@@ -77,6 +77,23 @@ struct SharedParams {
     pub callback: Arc<dyn Fn(MetaAttached<Entry, EntryMeta>) + Sync + Send>,
 }
 
+const MAX_QUEUED_TASKS: usize = 2000;
+const CACHE_PERCENT: u128 = 80;
+
+fn cache_memory_limit(mem_limit: usize) -> usize {
+    ((mem_limit as u128) * CACHE_PERCENT / 100) as usize
+}
+
+fn should_pause_decode(queued_tasks: usize, memory_used: usize, mem_limit: Option<usize>) -> bool {
+    if queued_tasks > MAX_QUEUED_TASKS {
+        return true;
+    }
+    if let Some(limit) = mem_limit {
+        return memory_used > limit;
+    }
+    false
+}
+
 impl Drop for Pack {
     fn drop(&mut self) {
         if self.clean_tmp {
@@ -112,10 +129,7 @@ impl Pack {
             temp_path.pop();
         }
         let thread_num = thread_num.unwrap_or_else(num_cpus::get);
-        let cache_mem_size = mem_limit.map(|mem_limit| {
-            // Use wider math to avoid 32-bit overflow when computing 80%.
-            ((mem_limit as u128) * 4 / 5) as usize
-        });
+        let cache_mem_size = mem_limit.map(cache_memory_limit);
         Pack {
             number: 0,
             signature: ObjectHash::default(),
@@ -449,13 +463,8 @@ impl Pack {
                     last_update_time = time_now;
                 }
             }
-            // 3 parts: Waitlist + TheadPool + Caches
-            // hardcode the limit of the tasks of threads_pool queue, to limit memory
-            while self.pool.queued_count() > 2000
-                || self
-                    .mem_limit
-                    .map(|limit| self.memory_used() > limit)
-                    .unwrap_or(false)
+            // 3 parts: Waitlist + ThreadPool + Caches
+            while should_pause_decode(self.pool.queued_count(), self.memory_used(), self.mem_limit)
             {
                 thread::yield_now();
             }
@@ -812,6 +821,34 @@ mod tests {
         hash::{HashKind, ObjectHash, set_hash_kind_for_test},
         internal::pack::{Pack, tests::init_logger},
     };
+
+    use super::{MAX_QUEUED_TASKS, cache_memory_limit, should_pause_decode};
+
+    #[test]
+    fn test_pause_decode_when_queue_is_too_long() {
+        assert!(!should_pause_decode(MAX_QUEUED_TASKS, 0, None));
+        assert!(should_pause_decode(MAX_QUEUED_TASKS + 1, 0, None));
+    }
+
+    #[test]
+    fn test_pause_decode_when_memory_is_too_large() {
+        assert!(!should_pause_decode(0, 100, Some(100)));
+        assert!(should_pause_decode(0, 101, Some(100)));
+    }
+
+    #[test]
+    fn test_decode_without_memory_limit() {
+        assert!(!should_pause_decode(0, usize::MAX, None));
+    }
+
+    #[test]
+    fn test_cache_memory_limit() {
+        assert_eq!(cache_memory_limit(100), 80);
+        assert_eq!(
+            cache_memory_limit(usize::MAX),
+            ((usize::MAX as u128) * 80 / 100) as usize
+        );
+    }
 
     #[tokio::test]
     async fn test_pack_check_header() {
